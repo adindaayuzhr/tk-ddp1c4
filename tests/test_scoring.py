@@ -1,4 +1,4 @@
-"""Unit tests untuk hierarki OOP Activity dan rumus skor urgensi (Run A1)."""
+"""Unit tests untuk hierarki OOP Activity, skor urgensi, CRUD service, dan seed (Run A1–A2)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from database.db import get_connection, init_db
+from database.seed import reset_and_seed, seed_sample_data
 from models.activity import (
     Activity,
     Assignment,
@@ -15,6 +16,14 @@ from models.activity import (
     QuizExam,
     create_activity_from_row,
     get_priority_tier,
+)
+from services.activity_service import (
+    create_activity,
+    delete_activity,
+    get_activity,
+    list_activities_with_scores,
+    set_activity_completed,
+    update_activity,
 )
 
 BASE_NOW = datetime(2026, 12, 7, 10, 0)
@@ -308,3 +317,278 @@ def test_timezone_aware_datetime_is_normalized_to_wib() -> None:
     )
 
     assert task.calculate_urgency_score(now_utc) == task.calculate_urgency_score(BASE_NOW)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests Run A2: CRUD activity_service, ranking tie-breaker, dan seed.py
+# ---------------------------------------------------------------------------
+
+
+def test_activity_crud_lifecycle(tmp_path) -> None:
+    """Menguji siklus penuh CRUD aktivitas: create, get, update, complete, delete."""
+    db_file = tmp_path / "crud.db"
+    init_db(db_file)
+
+    deadline = BASE_NOW + timedelta(days=2)
+    activity_id = create_activity(
+        title="  TP 4 DDP 1  ",
+        course_or_context="DDP 1",
+        activity_type="assignment",
+        deadline=deadline,
+        estimated_minutes=180,
+        difficulty=4,
+        notes="Fokus modul service",
+        db_path=db_file,
+    )
+
+    created = get_activity(activity_id, db_path=db_file)
+    assert isinstance(created, Assignment)
+    assert created.id == activity_id
+    assert created.title == "TP 4 DDP 1"
+    assert created.course_or_context == "DDP 1"
+    assert created.deadline == deadline
+    assert created.estimated_minutes == 180
+    assert created.difficulty == 4
+    assert created.is_completed is False
+
+    # Update sebagian field termasuk jenis aktivitas
+    new_deadline = BASE_NOW + timedelta(days=1)
+    updated_ok = update_activity(
+        activity_id,
+        title="Kuis Susulan DDP 1",
+        activity_type="quiz_exam",
+        deadline=new_deadline,
+        estimated_minutes=90,
+        difficulty=5,
+        notes="Belajar OOP & rekursi",
+        db_path=db_file,
+    )
+    assert updated_ok is True
+
+    updated = get_activity(activity_id, db_path=db_file)
+    assert isinstance(updated, QuizExam)
+    assert updated.title == "Kuis Susulan DDP 1"
+    assert updated.deadline == new_deadline
+    assert updated.estimated_minutes == 90
+    assert updated.difficulty == 5
+    assert updated.notes == "Belajar OOP & rekursi"
+
+    # Toggle status selesai
+    assert set_activity_completed(activity_id, True, db_path=db_file) is True
+    assert get_activity(activity_id, db_path=db_file).is_completed is True
+    assert set_activity_completed(activity_id, False, db_path=db_file) is True
+    assert get_activity(activity_id, db_path=db_file).is_completed is False
+
+    # ID yang tidak ada mengembalikan False / None
+    assert update_activity(9999, title="Tidak Ada", db_path=db_file) is False
+    assert set_activity_completed(9999, True, db_path=db_file) is False
+    assert get_activity(9999, db_path=db_file) is None
+
+    # Hapus aktivitas
+    assert delete_activity(activity_id, db_path=db_file) is True
+    assert get_activity(activity_id, db_path=db_file) is None
+    assert delete_activity(activity_id, db_path=db_file) is False
+
+
+def test_activity_service_validates_invalid_inputs(tmp_path) -> None:
+    """Validasi create_activity dan update_activity menolak input tidak valid."""
+    db_file = tmp_path / "validation.db"
+    init_db(db_file)
+    deadline = BASE_NOW + timedelta(hours=24)
+
+    with pytest.raises(ValueError, match="Judul"):
+        create_activity("   ", "DDP 1", "assignment", deadline, db_path=db_file)
+
+    with pytest.raises(ValueError, match="Jenis aktivitas"):
+        create_activity("Tugas", "DDP 1", "seminar", deadline, db_path=db_file)
+
+    with pytest.raises(ValueError, match="Estimasi durasi"):
+        create_activity("Tugas", "DDP 1", "assignment", deadline, estimated_minutes=0, db_path=db_file)
+
+    with pytest.raises(ValueError, match="Tingkat kesulitan"):
+        create_activity("Tugas", "DDP 1", "assignment", deadline, difficulty=0, db_path=db_file)
+
+    with pytest.raises(ValueError, match="Tingkat kesulitan"):
+        create_activity("Tugas", "DDP 1", "assignment", deadline, difficulty=6, db_path=db_file)
+
+    with pytest.raises(ValueError, match="deadline"):
+        create_activity("Tugas", "DDP 1", "assignment", "bukan-tanggal", db_path=db_file)
+
+    valid_id = create_activity("Tugas Valid", "DDP 1", "lab", deadline, db_path=db_file)
+    with pytest.raises(ValueError, match="Judul"):
+        update_activity(valid_id, title="", db_path=db_file)
+    with pytest.raises(ValueError, match="Estimasi durasi"):
+        update_activity(valid_id, estimated_minutes=-10, db_path=db_file)
+    with pytest.raises(ValueError, match="Tingkat kesulitan"):
+        update_activity(valid_id, difficulty=7, db_path=db_file)
+
+
+def test_list_activities_with_scores_tie_breakers(tmp_path) -> None:
+    """Ranking mengikuti urutan: score DESC, deadline ASC, effective_minutes DESC."""
+    db_file = tmp_path / "ranking.db"
+    init_db(db_file)
+
+    # Tiga QuizExam overdue ekstrem -> semuanya mentok skor 100.0 untuk uji tie-breaker
+    dl_earlier = BASE_NOW - timedelta(hours=4)
+    dl_later = BASE_NOW - timedelta(hours=2)
+
+    id_later_small = create_activity(
+        "UAS Lebih Lambat & Ringan",
+        "Kalkulus",
+        "quiz_exam",
+        dl_later,
+        estimated_minutes=360,
+        difficulty=5,
+        db_path=db_file,
+    )
+    id_later_big = create_activity(
+        "UAS Lebih Lambat & Berat",
+        "Kalkulus",
+        "quiz_exam",
+        dl_later,
+        estimated_minutes=480,
+        difficulty=5,
+        db_path=db_file,
+    )
+    id_earlier = create_activity(
+        "UAS Paling Awal",
+        "DDP 1",
+        "quiz_exam",
+        dl_earlier,
+        estimated_minutes=360,
+        difficulty=5,
+        db_path=db_file,
+    )
+    id_low_score = create_activity(
+        "Makalah Santai",
+        "MPKT",
+        "assignment",
+        BASE_NOW + timedelta(days=10),
+        estimated_minutes=60,
+        difficulty=1,
+        db_path=db_file,
+    )
+
+    ranked = list_activities_with_scores(now=BASE_NOW, db_path=db_file)
+    ranked_ids = [item["activity"].id for item in ranked]
+
+    # Skor 100.0 di atas skor rendah; sesama 100.0 diurutkan deadline ASC lalu effective_minutes DESC
+    assert [item["score"] for item in ranked[:3]] == [100.0, 100.0, 100.0]
+    assert ranked[3]["score"] < 100.0
+    assert ranked_ids == [id_earlier, id_later_big, id_later_small, id_low_score]
+    assert ranked[0]["tier"] == "Kritis"
+    assert ranked[0]["is_overdue"] is True
+
+
+def test_list_activities_filters_completed_and_applies_remaining_minutes_map(tmp_path) -> None:
+    """include_completed menyaring aktivitas selesai dan remaining_minutes_map menimpa estimasi."""
+    db_file = tmp_path / "filter_remaining.db"
+    init_db(db_file)
+
+    active_id = create_activity(
+        "Proyek Besar",
+        "DDP 1",
+        "assignment",
+        BASE_NOW + timedelta(days=3),
+        estimated_minutes=120,
+        difficulty=3,
+        db_path=db_file,
+    )
+    done_id = create_activity(
+        "Lab Lama",
+        "DDP 1",
+        "lab",
+        BASE_NOW - timedelta(days=1),
+        estimated_minutes=60,
+        difficulty=2,
+        db_path=db_file,
+    )
+    set_activity_completed(done_id, True, db_path=db_file)
+
+    only_active = list_activities_with_scores(include_completed=False, now=BASE_NOW, db_path=db_file)
+    assert [item["activity"].id for item in only_active] == [active_id]
+
+    with_done = list_activities_with_scores(include_completed=True, now=BASE_NOW, db_path=db_file)
+    assert [item["activity"].id for item in with_done] == [active_id, done_id]
+    assert with_done[1]["score"] == 0.0
+
+    # remaining_minutes_map menimpa estimated_minutes (termasuk nilai 0)
+    high_remaining = list_activities_with_scores(
+        remaining_minutes_map={active_id: 360},
+        now=BASE_NOW,
+        db_path=db_file,
+    )
+    zero_remaining = list_activities_with_scores(
+        remaining_minutes_map={active_id: 0},
+        now=BASE_NOW,
+        db_path=db_file,
+    )
+    assert high_remaining[0]["effective_minutes"] == 360
+    assert zero_remaining[0]["effective_minutes"] == 0
+    assert high_remaining[0]["score"] > zero_remaining[0]["score"]
+
+
+def test_seed_sample_data_is_idempotent_and_populates_all_tables(tmp_path) -> None:
+    """seed_sample_data mengisi 5 tabel secara realistis dan idempotent saat dipanggil ulang."""
+    db_file = tmp_path / "seed.db"
+
+    first_run = seed_sample_data(db_file)
+    second_run = seed_sample_data(db_file)
+
+    assert first_run is True
+    assert second_run is False
+
+    with get_connection(db_file) as conn:
+        activities = conn.execute("SELECT * FROM activities").fetchall()
+        subtasks = conn.execute("SELECT * FROM subtasks").fetchall()
+        members = conn.execute("SELECT * FROM team_members").fetchall()
+        busy_slots = conn.execute("SELECT * FROM busy_slots").fetchall()
+        sessions = conn.execute("SELECT * FROM focus_sessions").fetchall()
+
+    # 6–8 aktivitas mencakup seluruh 4 jenis aktivitas
+    assert 6 <= len(activities) <= 8
+    assert {row["activity_type"] for row in activities} == {
+        "assignment",
+        "quiz_exam",
+        "lab",
+        "meeting",
+    }
+
+    # Sub-task memiliki kedalaman 3 tingkat (root -> level 2 -> level 3)
+    parent_by_id = {row["id"]: row["parent_id"] for row in subtasks}
+    has_level_3 = any(
+        parent_id is not None and parent_by_id.get(parent_id) is not None
+        for parent_id in parent_by_id.values()
+    )
+    assert has_level_3 is True
+
+    # 3 anggota tim: Owen, Adit, Irsyad + jadwal sibuk valid + 3 sesi fokus
+    assert {row["name"] for row in members} == {"Owen", "Adit", "Irsyad"}
+    assert len(busy_slots) >= 6
+    assert all(row["end_time"] > row["start_time"] for row in busy_slots)
+    assert len(sessions) == 3
+
+    # Data seed dapat langsung diranking oleh activity_service tanpa error
+    ranked = list_activities_with_scores(db_path=db_file)
+    assert len(ranked) >= 6
+
+
+def test_reset_and_seed_restores_clean_sample_dataset(tmp_path) -> None:
+    """reset_and_seed menghapus data tambahan dan mengembalikan data contoh awal."""
+    db_file = tmp_path / "reset_seed.db"
+    seed_sample_data(db_file)
+
+    initial_count = len(list_activities_with_scores(include_completed=True, db_path=db_file))
+    create_activity(
+        "Aktivitas Sementara",
+        "Uji Coba",
+        "lab",
+        BASE_NOW + timedelta(days=1),
+        db_path=db_file,
+    )
+    assert len(list_activities_with_scores(include_completed=True, db_path=db_file)) == initial_count + 1
+
+    reset_and_seed(db_file)
+    restored = list_activities_with_scores(include_completed=True, db_path=db_file)
+    assert len(restored) == initial_count
+    assert all(item["activity"].title != "Aktivitas Sementara" for item in restored)
