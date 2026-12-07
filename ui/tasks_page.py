@@ -1,8 +1,9 @@
-"""Halaman Manajemen Aktivitas, Pohon Sub-task Bertingkat, dan Mode Fokus (Run B3)."""
+"""Halaman Manajemen Aktivitas, Pohon Sub-task Bertingkat, dan Mode Fokus Pomodoro."""
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
+import time as time_module
 from typing import Any
 
 import streamlit as st
@@ -14,6 +15,13 @@ from services.activity_service import (
     list_activities_with_scores,
     set_activity_completed,
     update_activity,
+)
+from services.pomodoro_service import (
+    calculate_elapsed_seconds,
+    format_countdown,
+    get_focus_sessions_for_activity,
+    get_focus_summary,
+    record_focus_session,
 )
 from services.subtask_service import (
     build_subtask_tree,
@@ -32,6 +40,14 @@ from ui.styles import (
 )
 
 MAX_SUBTASK_DEPTH = 2  # depth 0 = Level 1, depth 1 = Level 2, depth 2 = Level 3
+
+POMODORO_PRESETS: dict[str, int] = {
+    "Fokus 25 menit": 25,
+    "Istirahat 5 menit": 5,
+    "Demo Cepat 1 menit": 1,
+}
+
+WIB = timezone(timedelta(hours=7))
 
 
 def _format_activity_option(item: dict[str, Any]) -> str:
@@ -283,7 +299,7 @@ def _render_subtask_node(node: SubTaskNode, activity_id: int) -> None:
 
     subtask = node.subtask
     level_num = depth + 1
-    indent_spaces = depth * 3  # indentasi visual jelas antar Level 1 -> Level 2 -> Level 3
+    indent_spaces = depth * 3
 
     with st.container(border=depth == 0):
         indent_prefix = "&nbsp;&nbsp;&nbsp;&nbsp;" * indent_spaces
@@ -333,7 +349,6 @@ def _render_subtask_node(node: SubTaskNode, activity_id: int) -> None:
                 delete_subtask(subtask.id)
                 st.rerun()
 
-        # Form tambah anak sub-task (hanya jika belum mencapai Level 3)
         if depth < MAX_SUBTASK_DEPTH and st.session_state.get(f"add_child_open_{subtask.id}", False):
             with st.form(f"form_add_child_{subtask.id}", clear_on_submit=True):
                 st.caption(f"Tambah anak untuk **{subtask.title}** (Level {level_num + 1})")
@@ -369,7 +384,6 @@ def _render_subtask_node(node: SubTaskNode, activity_id: int) -> None:
                 except ValueError as exc:
                     st.error(str(exc))
 
-    # Render anak-anak secara rekursif (batas maksimal depth == 2 -> Level 3)
     for child in node.children:
         if child.depth <= MAX_SUBTASK_DEPTH:
             _render_subtask_node(child, activity_id=activity_id)
@@ -378,7 +392,10 @@ def _render_subtask_node(node: SubTaskNode, activity_id: int) -> None:
 def _render_subtask_tree_section(activity_id: int, activity_title: str) -> None:
     """Merender statistik progres, form root sub-task, dan pohon rekursif 3 tingkat."""
     st.subheader(f"Pohon Sub-task Bertingkat — {activity_title}")
-    st.caption("Struktur bertingkat maksimal 3 level (Level 1 → Level 2 → Level 3). Mencentang parent akan menandai seluruh anak, dan semua anak selesai akan menandai parent selesai.")
+    st.caption(
+        "Struktur bertingkat maksimal 3 level (Level 1 → Level 2 → Level 3). "
+        "Mencentang parent akan menandai seluruh anak, dan semua anak selesai akan menandai parent selesai."
+    )
 
     stats = get_activity_subtask_stats(activity_id)
     if stats["has_subtasks"]:
@@ -395,7 +412,6 @@ def _render_subtask_tree_section(activity_id: int, activity_title: str) -> None:
     else:
         st.caption("Belum ada sub-task pada aktivitas ini. Tambahkan root sub-task pertama di bawah.")
 
-    # Form tambah root sub-task (Level 1)
     with st.form(f"form_add_root_subtask_{activity_id}", clear_on_submit=True):
         r_col1, r_col2, r_col3 = st.columns([3.5, 1.3, 1.2])
         with r_col1:
@@ -480,10 +496,248 @@ def _render_tasks_and_subtasks_tab() -> None:
             )
 
 
+def _init_pomodoro_state(default_minutes: int = 25) -> None:
+    """Menginisialisasi state timer Pomodoro di st.session_state."""
+    if "pomo_preset_minutes" not in st.session_state:
+        st.session_state["pomo_preset_minutes"] = int(default_minutes)
+    if "pomo_is_running" not in st.session_state:
+        st.session_state["pomo_is_running"] = False
+    if "pomo_started_at" not in st.session_state:
+        st.session_state["pomo_started_at"] = 0.0
+    if "pomo_accumulated_seconds" not in st.session_state:
+        st.session_state["pomo_accumulated_seconds"] = 0
+
+
+def _apply_preset_duration(minutes: int) -> None:
+    """Mengatur durasi preset baru dan mereset timer ke posisi awal."""
+    st.session_state["pomo_preset_minutes"] = int(minutes)
+    st.session_state["pomo_is_running"] = False
+    st.session_state["pomo_started_at"] = 0.0
+    st.session_state["pomo_accumulated_seconds"] = 0
+
+
+def _current_elapsed_seconds(now_ts: float | None = None) -> int:
+    """Menghitung detik berjalan terkini berdasarkan state di session_state."""
+    now_val = time_module.time() if now_ts is None else now_ts
+    return calculate_elapsed_seconds(
+        started_at_timestamp=float(st.session_state.get("pomo_started_at", 0.0)),
+        now_timestamp=now_val,
+        accumulated_seconds=int(st.session_state.get("pomo_accumulated_seconds", 0)),
+        is_running=bool(st.session_state.get("pomo_is_running", False)),
+    )
+
+
+@st.fragment(run_every="1s")
+def _pomodoro_countdown_fragment() -> None:
+    """Blok countdown 1 detik non-blocking yang me-refresh dirinya sendiri saat berjalan."""
+    preset_minutes = int(st.session_state.get("pomo_preset_minutes", 25))
+    total_seconds = preset_minutes * 60
+    elapsed = _current_elapsed_seconds()
+    remaining_seconds = max(0, total_seconds - elapsed)
+    is_running = bool(st.session_state.get("pomo_is_running", False))
+
+    status_label = "Sedang Berjalan" if is_running else ("Dijeda" if elapsed > 0 else "Siap Mulai")
+    st.markdown(
+        f"<div style='text-align:center; padding: 12px 0;'>"
+        f"<div style='font-size: 3.2rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1;'>"
+        f"{format_countdown(remaining_seconds)}"
+        f"</div>"
+        f"<div style='opacity: 0.75; margin-top: 6px;'>Status: <b>{status_label}</b> • Target: {preset_minutes} menit</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    ratio = min(1.0, max(0.0, elapsed / total_seconds)) if total_seconds > 0 else 0.0
+    st.progress(ratio)
+
+    if is_running and remaining_seconds == 0:
+        st.toast("Waktu timer telah habis! Kamu bisa klik 'Selesaikan & Catat Sesi'.", icon="⏰")
+
+
+def _render_pomodoro_tab() -> None:
+    """Merender panel Mode Fokus (Pomodoro) untuk Run B4."""
+    st.subheader("Mode Fokus (Pomodoro)")
+    st.caption("Pilih aktivitas dan durasi sesi, jalankan timer non-blocking, lalu catat sesi ke database.")
+
+    items = list_activities_with_scores(include_completed=False)
+    if not items:
+        items = list_activities_with_scores(include_completed=True)
+
+    if not items:
+        st.info("Belum ada aktivitas yang tersedia. Tambahkan aktivitas terlebih dahulu di tab **Tugas & Sub-task**.")
+        return
+
+    _init_pomodoro_state(default_minutes=25)
+
+    activity_ids = [it["activity"].id for it in items if it["activity"].id is not None]
+    preferred_id = st.session_state.get("selected_activity_id")
+    default_idx = activity_ids.index(preferred_id) if preferred_id in activity_ids else 0
+
+    col_target, col_preset = st.columns([1.3, 1.2], gap="large")
+
+    with col_target:
+        selected_item = st.selectbox(
+            "Pilih Aktivitas Target",
+            options=items,
+            index=default_idx,
+            format_func=_format_activity_option,
+            key="pomo_activity_selector",
+        )
+        selected_activity = selected_item["activity"]
+        st.session_state["selected_activity_id"] = selected_activity.id
+
+        subtasks = get_subtasks_for_activity(selected_activity.id)
+        subtask_options: list[int | None] = [None] + [s.id for s in subtasks]
+        subtask_map = {s.id: s for s in subtasks}
+
+        def _fmt_subtask(sub_id: int | None) -> str:
+            if sub_id is None:
+                return "— Tanpa Sub-task spesifik (Fokus Aktivitas Umum) —"
+            st_obj = subtask_map.get(sub_id)
+            if not st_obj:
+                return f"Sub-task #{sub_id}"
+            done_tag = " [Selesai]" if st_obj.is_completed else ""
+            return f"{st_obj.title} ({st_obj.estimated_minutes}m){done_tag}"
+
+        selected_subtask_id = st.selectbox(
+            "Pilih Sub-task Target (Opsional)",
+            options=subtask_options,
+            format_func=_fmt_subtask,
+            key="pomo_subtask_selector",
+        )
+
+    with col_preset:
+        st.markdown("**Preset Durasi**")
+        preset_labels = list(POMODORO_PRESETS.keys())
+        current_preset_mins = int(st.session_state.get("pomo_preset_minutes", 25))
+        current_label = next(
+            (lbl for lbl, mins in POMODORO_PRESETS.items() if mins == current_preset_mins),
+            "Fokus 25 menit",
+        )
+
+        chosen_label = st.radio(
+            "Pilih Durasi",
+            options=preset_labels,
+            index=preset_labels.index(current_label),
+            horizontal=True,
+            label_visibility="collapsed",
+            key="pomo_preset_radio",
+        )
+        chosen_minutes = POMODORO_PRESETS[chosen_label]
+        if chosen_minutes != current_preset_mins:
+            _apply_preset_duration(chosen_minutes)
+            st.rerun()
+
+    st.divider()
+
+    with st.container(border=True):
+        _pomodoro_countdown_fragment()
+
+        b1, b2, b3, b4 = st.columns(4)
+        is_running = bool(st.session_state.get("pomo_is_running", False))
+
+        with b1:
+            if st.button("Mulai", type="primary", disabled=is_running, use_container_width=True, key="pomo_btn_start"):
+                st.session_state["pomo_is_running"] = True
+                st.session_state["pomo_started_at"] = time_module.time()
+                st.rerun()
+
+        with b2:
+            if st.button("Jeda", disabled=not is_running, use_container_width=True, key="pomo_btn_pause"):
+                now_ts = time_module.time()
+                st.session_state["pomo_accumulated_seconds"] = _current_elapsed_seconds(now_ts)
+                st.session_state["pomo_is_running"] = False
+                st.session_state["pomo_started_at"] = 0.0
+                st.rerun()
+
+        with b3:
+            if st.button("Reset", use_container_width=True, key="pomo_btn_reset"):
+                st.session_state["pomo_is_running"] = False
+                st.session_state["pomo_started_at"] = 0.0
+                st.session_state["pomo_accumulated_seconds"] = 0
+                st.rerun()
+
+        with b4:
+            mark_subtask_done = False
+            if selected_subtask_id is not None and not subtask_map[selected_subtask_id].is_completed:
+                mark_subtask_done = st.checkbox(
+                    "Tandai sub-task selesai saat dicatat",
+                    value=False,
+                    key="pomo_mark_subtask_done",
+                )
+
+            if st.button("Selesaikan & Catat Sesi", use_container_width=True, key="pomo_btn_complete"):
+                elapsed_sec = _current_elapsed_seconds(time_module.time())
+                preset_mins = int(st.session_state.get("pomo_preset_minutes", 25))
+                # Jika user menyelesaikan lebih awal, catat minimal 1 menit (atau durasi preset jika sudah penuh)
+                if elapsed_sec >= preset_mins * 60:
+                    logged_minutes = preset_mins
+                else:
+                    logged_minutes = max(1, round(elapsed_sec / 60)) if elapsed_sec > 0 else preset_mins
+
+                try:
+                    record_focus_session(
+                        activity_id=selected_activity.id,
+                        duration_minutes=int(logged_minutes),
+                        subtask_id=selected_subtask_id,
+                    )
+                    if selected_subtask_id is not None and mark_subtask_done:
+                        toggle_subtask_completion(selected_subtask_id, True)
+
+                    # Reset timer setelah sesi dicatat
+                    st.session_state["pomo_is_running"] = False
+                    st.session_state["pomo_started_at"] = 0.0
+                    st.session_state["pomo_accumulated_seconds"] = 0
+                    st.success(f"Sesi fokus ({logged_minutes} menit) berhasil dicatat ke riwayat!")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(f"Gagal mencatat sesi fokus: {exc}")
+
+    st.divider()
+
+    # Ringkasan sesi & tabel riwayat sesi fokus terbaru
+    overall_summary = get_focus_summary()
+    activity_summary = get_focus_summary(activity_id=selected_activity.id)
+    sessions = get_focus_sessions_for_activity(selected_activity.id)
+
+    today_str = datetime.now(WIB).strftime("%Y-%m-%d")
+    today_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_sessions = [
+        s for s in sessions if s.completed_at.startswith(today_str) or s.completed_at.startswith(today_utc_str)
+    ]
+    today_minutes = sum(s.duration_minutes for s in today_sessions)
+
+    m_col1, m_col2, m_col3 = st.columns(3)
+    m_col1.metric("Sesi Hari Ini (Aktivitas Ini)", f"{len(today_sessions)} sesi ({today_minutes}m)")
+    m_col2.metric("Total Aktivitas Ini", f"{activity_summary['session_count']} sesi ({format_minutes(activity_summary['total_minutes'])})")
+    m_col3.metric("Total Semua Aktivitas", f"{overall_summary['session_count']} sesi ({format_minutes(overall_summary['total_minutes'])})")
+
+    st.markdown(f"**Riwayat Sesi Fokus Terbaru — {selected_activity.title}**")
+    if not sessions:
+        st.caption("Belum ada sesi fokus yang tercatat untuk aktivitas ini.")
+    else:
+        rows_data = []
+        for sess in sessions[:15]:
+            sub_label = (
+                subtask_map[sess.subtask_id].title
+                if (sess.subtask_id is not None and sess.subtask_id in subtask_map)
+                else ("—" if sess.subtask_id is None else f"Sub-task #{sess.subtask_id}")
+            )
+            rows_data.append(
+                {
+                    "ID": sess.id,
+                    "Sub-task": sub_label,
+                    "Durasi": f"{sess.duration_minutes} menit",
+                    "Waktu Selesai": sess.completed_at,
+                }
+            )
+        st.dataframe(rows_data, use_container_width=True, hide_index=True)
+
+
 def render_tasks_page() -> None:
     """Entry point halaman Tugas (Run B3: Aktivitas & Sub-task; Run B4: Mode Fokus Pomodoro)."""
     st.title("Manajemen Tugas & Fokus")
-    st.caption("Kelola aktivitas, pecah menjadi sub-task bertingkat hingga 3 level, dan pantau progres pengerjaan.")
+    st.caption("Kelola aktivitas, pecah menjadi sub-task bertingkat hingga 3 level, dan jalankan sesi fokus Pomodoro.")
 
     tab_tasks, tab_pomodoro = st.tabs(["Tugas & Sub-task", "Mode Fokus (Pomodoro)"])
 
@@ -491,7 +745,4 @@ def render_tasks_page() -> None:
         _render_tasks_and_subtasks_tab()
 
     with tab_pomodoro:
-        st.info(
-            "Panel **Mode Fokus (Pomodoro)** akan diaktifkan pada **Run B4** "
-            "dengan timer berbasis `st.session_state` + `@st.fragment(run_every='1s')`."
-        )
+        _render_pomodoro_tab()
