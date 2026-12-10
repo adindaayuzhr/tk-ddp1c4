@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 import streamlit as st
 
@@ -21,7 +21,7 @@ PAGES: dict[str, Callable[[], None]] = {
     "Ekspor Kalender": render_export_page,
 }
 
-_TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
+TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
     "selected_activity_id",
     "meeting_free_slots",
     "meeting_selected_members",
@@ -35,16 +35,17 @@ _TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
 
 
 def _clear_transient_session_state() -> None:
-    """Membersihkan state UI sementara setelah reset database agar tidak ada data basi."""
-    for key in _TRANSIENT_SESSION_KEYS:
+    """Membersihkan state sementara halaman UI setelah database direset."""
+    for key in TRANSIENT_SESSION_KEYS:
         st.session_state.pop(key, None)
 
 
 def _render_sidebar_feedback() -> None:
-    """Menampilkan notifikasi singkat hasil aksi sidebar bila tersedia."""
+    """Menampilkan pesan umpan balik satu kali di sidebar setelah rerun."""
     feedback = st.session_state.pop("sidebar_feedback", None)
     if not feedback:
         return
+
     level, message = feedback
     if level == "success":
         st.sidebar.success(message)
@@ -95,7 +96,10 @@ def _render_sidebar() -> str:
             st.session_state["sidebar_feedback"] = ("success", "Data contoh berhasil dimuat!")
             st.rerun()
         else:
-            st.session_state["sidebar_feedback"] = ("info", "Database sudah memiliki data.")
+            st.session_state["sidebar_feedback"] = (
+                "info",
+                "Database sudah memiliki data. Gunakan Reset Data untuk memuat ulang data contoh.",
+            )
             st.rerun()
 
     if st.sidebar.button("Reset Data", width="stretch", key="sidebar_reset_trigger"):
@@ -119,7 +123,7 @@ def _render_sidebar() -> str:
                 st.session_state["confirm_reset_data"] = False
                 st.session_state["sidebar_feedback"] = (
                     "success",
-                    "Data berhasil direset ke contoh awal!",
+                    "Data berhasil direset ke data contoh awal.",
                 )
                 st.rerun()
         with col_cancel:
@@ -144,7 +148,7 @@ def _render_sidebar() -> str:
 
 
 def main() -> None:
-    """Menjalankan konfigurasi halaman, tema global, inisialisasi DB, dan navigasi sidebar."""
+    """Menjalankan konfigurasi halaman, tema global, inisialisasi DB, dan merender halaman aktif."""
     st.set_page_config(
         page_title="AntiKeteteran",
         page_icon="📚",
