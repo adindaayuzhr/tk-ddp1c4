@@ -8,3 +8,5 @@ data/*.db
 context.md
 agents.md
 logs.md
+brief.md
+design_ref/
