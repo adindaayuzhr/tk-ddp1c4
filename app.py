@@ -1,52 +1,112 @@
-"""Entry point utama aplikasi web Streamlit AntiKeteteran (Skeleton Stage 0)."""
+"""Entry point utama aplikasi web Streamlit AntiKeteteran."""
 
 from __future__ import annotations
 
-import importlib
-from typing import Callable
+from collections.abc import Callable
 
 import streamlit as st
 
 from database.db import init_db
+from database.seed import reset_and_seed, seed_sample_data
+from ui.dashboard_page import render_dashboard_page
+from ui.export_page import render_export_page
+from ui.meeting_sync_page import render_meeting_sync_page
+from ui.tasks_page import render_tasks_page
 
-PAGES: dict[str, tuple[str, str]] = {
-    "Dashboard": ("ui.dashboard_page", "render_dashboard_page"),
-    "Tugas & Fokus": ("ui.tasks_page", "render_tasks_page"),
-    "Sinkronisasi Rapat": ("ui.meeting_sync_page", "render_meeting_sync_page"),
-    "Ekspor Kalender": ("ui.export_page", "render_export_page"),
+PAGES: dict[str, Callable[[], None]] = {
+    "Dashboard": render_dashboard_page,
+    "Tugas & Fokus": render_tasks_page,
+    "Sinkronisasi Rapat": render_meeting_sync_page,
+    "Ekspor Kalender": render_export_page,
 }
 
-
-def _load_page_renderer(module_name: str, func_name: str) -> Callable[[], None] | None:
-    """Memuat fungsi render halaman secara dinamis agar tiap anggota bisa preview paralel."""
-    try:
-        module = importlib.import_module(module_name)
-    except ImportError as exc:
-        # Hanya anggap belum tersedia jika modul halaman itu sendiri belum ada
-        if getattr(exc, "name", None) == module_name:
-            return None
-        raise
-    return getattr(module, func_name, None)
+TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
+    "selected_activity_id",
+    "meeting_free_slots",
+    "meeting_selected_members",
+    "meeting_success",
+    "pomo_is_running",
+    "pomo_started_at",
+    "pomo_accumulated_seconds",
+)
 
 
-def _handle_seed_button() -> None:
-    """Memanggil seed_sample_data secara aman apabila database/seed.py sudah tersedia."""
-    try:
-        from database.seed import seed_sample_data
-    except ImportError:
-        st.sidebar.info("Modul data contoh (`database/seed.py`) belum tersedia di branch ini.")
+def _clear_transient_session_state() -> None:
+    """Membersihkan state sementara halaman UI setelah database direset."""
+    for key in TRANSIENT_SESSION_KEYS:
+        st.session_state.pop(key, None)
+
+
+def _render_sidebar_feedback() -> None:
+    """Menampilkan pesan umpan balik satu kali di sidebar setelah rerun."""
+    feedback = st.session_state.pop("sidebar_feedback", None)
+    if not feedback:
         return
 
-    inserted = seed_sample_data()
-    if inserted:
-        st.sidebar.success("Data contoh berhasil dimuat!")
-        st.rerun()
+    level, message = feedback
+    if level == "success":
+        st.sidebar.success(message)
     else:
-        st.sidebar.info("Database sudah memiliki data.")
+        st.sidebar.info(message)
+
+
+def _render_sidebar() -> str:
+    """Merender branding, navigasi 4 halaman, kontrol data, dan info Kelompok C4."""
+    st.sidebar.title("📚 AntiKeteteran")
+    st.sidebar.caption("Manajemen Prioritas, Pemecah Tugas & Sinkronisasi Rapat Mahasiswa")
+
+    selected_page = st.sidebar.radio("Navigasi", list(PAGES.keys()))
+
+    st.sidebar.divider()
+    st.sidebar.markdown("**Pengelolaan Data**")
+    _render_sidebar_feedback()
+
+    if st.sidebar.button("Muat Data Contoh", width="stretch"):
+        inserted = seed_sample_data()
+        if inserted:
+            st.session_state["sidebar_feedback"] = (
+                "success",
+                "Data contoh berhasil dimuat!",
+            )
+            st.rerun()
+        else:
+            st.sidebar.info(
+                "Database sudah memiliki data. Gunakan Reset Data untuk memuat ulang data contoh."
+            )
+
+    if st.sidebar.button("Reset Data", width="stretch"):
+        st.session_state["confirm_reset_data"] = True
+
+    if st.session_state.get("confirm_reset_data", False):
+        st.sidebar.warning(
+            "Semua data saat ini akan dihapus lalu diisi ulang dengan data contoh awal."
+        )
+        col_confirm, col_cancel = st.sidebar.columns(2)
+        if col_confirm.button("Ya, Reset", type="primary", width="stretch"):
+            reset_and_seed()
+            _clear_transient_session_state()
+            st.session_state["confirm_reset_data"] = False
+            st.session_state["sidebar_feedback"] = (
+                "success",
+                "Data berhasil direset ke data contoh awal.",
+            )
+            st.rerun()
+        if col_cancel.button("Batal", width="stretch"):
+            st.session_state["confirm_reset_data"] = False
+            st.rerun()
+
+    st.sidebar.divider()
+    st.sidebar.caption(
+        "**Kelompok C4 — DDP 1 Fasilkom UI**  \n"
+        "Owen/Adinda • Adit • Irsyad  \n"
+        "Semester Gasal 2026–2027"
+    )
+
+    return selected_page
 
 
 def main() -> None:
-    """Menjalankan konfigurasi halaman, inisialisasi DB, dan navigasi sidebar."""
+    """Menjalankan konfigurasi halaman, inisialisasi DB, dan merender halaman aktif."""
     st.set_page_config(
         page_title="AntiKeteteran",
         page_icon="📚",
@@ -55,25 +115,8 @@ def main() -> None:
 
     init_db()
 
-    st.sidebar.title("AntiKeteteran")
-    st.sidebar.caption("Manajemen Prioritas & Sinkronisasi Jadwal Mahasiswa")
-
-    selected_page = st.sidebar.radio("Navigasi", list(PAGES.keys()))
-
-    st.sidebar.divider()
-    if st.sidebar.button("Muat Data Contoh", use_container_width=True):
-        _handle_seed_button()
-
-    module_name, func_name = PAGES[selected_page]
-    renderer = _load_page_renderer(module_name, func_name)
-
-    if renderer is None:
-        st.title(selected_page)
-        st.info(
-            f"Halaman **{selected_page}** sedang dikembangkan (`{module_name}.py` belum tersedia)."
-        )
-    else:
-        renderer()
+    selected_page = _render_sidebar()
+    PAGES[selected_page]()
 
 
 if __name__ == "__main__":
